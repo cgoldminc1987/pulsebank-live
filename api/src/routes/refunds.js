@@ -3,6 +3,7 @@ const { z } = require('zod');
 const { v4: uuidv4 } = require('uuid');
 const router = express.Router();
 const { refundToCreditCard, refundToBankAccount } = require('../adapters/stripe');
+const { emitMerchantEvent } = require('../services/webhooks');
 
 // POST /api/v1/refunds
 // Refund store credit off a gift card back to the original payment method:
@@ -74,7 +75,7 @@ router.post('/', async (req,res,next) => {
     }
     const dbStatus = result.status === 'pending_payout' ? 'pending_payout' : result.status;
     await pool.query('UPDATE refunds SET status=$1, processor_reference=$2, completed_at=NOW() WHERE id=$3', [dbStatus, result.reference, refundId]);
-    return res.status(201).json({
+    const payload = {
       id: refundId,
       card_id: card.id,
       merchant_id: card.merchant_id,
@@ -84,7 +85,9 @@ router.post('/', async (req,res,next) => {
       balance_after: newBal,
       processor: result,
       disclosure: 'Refund returns unredeemed store credit to the original payment method; funds leave trust_bc_001.'
-    });
+    };
+    emitMerchantEvent(pool, card.merchant_id, 'refund.created', payload);
+    return res.status(201).json(payload);
   } catch (e) {
     if (e.code === 'STRIPE_NOT_CONFIGURED' || e.code === 'MISSING_PAYMENT_INTENT' || e.code === 'STRIPE_SELF_DESTINATION') {
       await pool.query("UPDATE refunds SET status='blocked', error=$1 WHERE id=$2", [e.message, refundId]);

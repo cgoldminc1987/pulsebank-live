@@ -271,4 +271,4 @@ async function reloadOpenLoopCard({ pool, cardId, amount_cad }) {
   return { id: cardId, new_balance: newBal, cdic_insured: true };
 }
 
-module.exports = { issueOpenLoopCard, reloadOpenLoopCard, getCardPolicy, OPEN_LOOP_CONFIG, requireKYC };
+module.exports = { issueOpenLoopCard, reloadOpenLoopCard, getCardPolicy, OPEN_LOOP_CONFIG, requireKYC, requireKYCVerified };

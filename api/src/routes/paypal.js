@@ -1,19 +1,42 @@
 const express = require('express');
+const { randomUUID } = require('crypto');
 const router = express.Router();
+const { requireAdmin } = require('../middleware/auth');
 
 /**
- * PayPal webhook receiver.
+ * PayPal webhook receiver & status/event log.
  * Env: PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET, PAYPAL_WEBHOOK_ID (from the PayPal dashboard),
  *      PAYPAL_ENV = "live" (default) | "sandbox"
  * Fails closed: without all three env vars it answers 503 and trusts nothing.
  */
-const BASE = (process.env.PAYPAL_ENV || 'live') === 'sandbox'
-  ? 'https://api-m.sandbox.paypal.com'
-  : 'https://api-m.paypal.com';
+function paypalBase() {
+  return (process.env.PAYPAL_ENV || 'live') === 'sandbox'
+    ? 'https://api-m.sandbox.paypal.com'
+    : 'https://api-m.paypal.com';
+}
+
+function isConfigured() {
+  return Boolean(process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET && process.env.PAYPAL_WEBHOOK_ID);
+}
+
+async function ensureProviderEventsTable(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS provider_webhook_events (
+      id UUID PRIMARY KEY,
+      provider TEXT NOT NULL,
+      event_id TEXT NOT NULL,
+      event_type TEXT,
+      merchant_id TEXT,
+      payload JSONB NOT NULL,
+      received_at TIMESTAMPTZ DEFAULT NOW(),
+      UNIQUE (provider, event_id)
+    )
+  `);
+}
 
 async function accessToken() {
   const auth = Buffer.from(`${process.env.PAYPAL_CLIENT_ID}:${process.env.PAYPAL_CLIENT_SECRET}`).toString('base64');
-  const r = await fetch(`${BASE}/v1/oauth2/token`, {
+  const r = await fetch(`${paypalBase()}/v1/oauth2/token`, {
     method: 'POST',
     headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: 'grant_type=client_credentials'
@@ -25,7 +48,7 @@ async function accessToken() {
 
 async function verifySignature(req, event) {
   const token = await accessToken();
-  const r = await fetch(`${BASE}/v1/notifications/verify-webhook-signature`, {
+  const r = await fetch(`${paypalBase()}/v1/notifications/verify-webhook-signature`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -42,8 +65,17 @@ async function verifySignature(req, event) {
   return r.ok && j.verification_status === 'SUCCESS';
 }
 
+router.get('/status', (req, res) => {
+  res.json({
+    provider: 'paypal',
+    environment: process.env.PAYPAL_ENV || 'live',
+    configured: isConfigured(),
+    endpoints: ['GET /api/v1/paypal/status', 'POST /api/v1/paypal/webhook', 'GET /api/v1/paypal/events'],
+  });
+});
+
 router.post('/webhook', async (req, res) => {
-  if (!process.env.PAYPAL_CLIENT_ID || !process.env.PAYPAL_CLIENT_SECRET || !process.env.PAYPAL_WEBHOOK_ID) {
+  if (!isConfigured()) {
     return res.status(503).json({ error: 'PayPal webhook not configured on this host' });
   }
   let event;
@@ -69,7 +101,43 @@ router.post('/webhook', async (req, res) => {
     default:
       console.log(`paypal event ignored: ${type} event=${event.id}`);
   }
-  res.json({ received: true });
+
+  let duplicate = false;
+  const pool = req.app.locals.pool;
+  if (pool && event.id) {
+    try {
+      await ensureProviderEventsTable(pool);
+      const ins = await pool.query(
+        `INSERT INTO provider_webhook_events (id, provider, event_id, event_type, payload)
+         VALUES ($1,'paypal',$2,$3,$4::jsonb)
+         ON CONFLICT (provider, event_id) DO NOTHING
+         RETURNING id`,
+        [randomUUID(), String(event.id), String(type || 'unknown'), JSON.stringify(event)]
+      );
+      duplicate = ins.rowCount === 0;
+    } catch (e) {
+      console.warn('paypal event persistence skipped:', e.message);
+    }
+  }
+
+  res.json({ received: true, event_id: event.id || null, duplicate });
+});
+
+router.get('/events', requireAdmin, async (req, res, next) => {
+  try {
+    const pool = req.app.locals.pool;
+    await ensureProviderEventsTable(pool);
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const { rows } = await pool.query(
+      `SELECT id, event_id, event_type, payload, received_at
+         FROM provider_webhook_events
+        WHERE provider='paypal'
+        ORDER BY received_at DESC
+        LIMIT $1`,
+      [limit]
+    );
+    res.json({ provider: 'paypal', items: rows });
+  } catch (e) { next(e); }
 });
 
 module.exports = router;

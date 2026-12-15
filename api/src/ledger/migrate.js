@@ -85,11 +85,85 @@ async function migrate(){
   CREATE INDEX IF NOT EXISTS stripe_orders_session_idx ON stripe_orders (stripe_session_id);
   INSERT INTO merchants (id, name, city) VALUES ('mer_pulsebank_online','PulseBank Online','Courtenay') ON CONFLICT DO NOTHING;
   `);
+  // Card lifecycle (reload, freeze/unfreeze), barcode aliases, API keys, merchant webhooks & provider event log
+  await pool.query(`
+  ALTER TABLE cards ADD COLUMN IF NOT EXISTS frozen_reason TEXT;
+  ALTER TABLE cards ADD COLUMN IF NOT EXISTS frozen_at TIMESTAMPTZ;
+  ALTER TABLE merchants ADD COLUMN IF NOT EXISTS square_access_token TEXT;
+  ALTER TABLE ledger_entries DROP CONSTRAINT IF EXISTS ledger_entries_type_check;
+  ALTER TABLE ledger_entries ADD CONSTRAINT ledger_entries_type_check
+    CHECK (type IN ('ISSUE','REDEEM','RELOAD','VOID','FREEZE','UNFREEZE','SETTLEMENT','FLOAT_INTEREST','BREAKAGE','REFUND','LITHIC_ISSUE'));
+
+  CREATE TABLE IF NOT EXISTS barcode_aliases (
+    barcode TEXT PRIMARY KEY,
+    card_id TEXT NOT NULL REFERENCES cards(id),
+    merchant_id TEXT,
+    registered_by TEXT,
+    note TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS barcode_aliases_card_idx ON barcode_aliases (card_id);
+
+  CREATE TABLE IF NOT EXISTS api_keys (
+    id UUID PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT UNIQUE NOT NULL,
+    merchant_id TEXT,
+    scopes TEXT[] DEFAULT ARRAY['*'],
+    active BOOLEAN DEFAULT true,
+    last_used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+  );
+
+  CREATE TABLE IF NOT EXISTS merchant_webhooks (
+    id UUID PRIMARY KEY,
+    merchant_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    events TEXT[] NOT NULL DEFAULT ARRAY['*'],
+    active BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+  );
+  CREATE INDEX IF NOT EXISTS merchant_webhooks_merchant_idx ON merchant_webhooks (merchant_id);
+
+  CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id UUID PRIMARY KEY,
+    webhook_id UUID NOT NULL,
+    merchant_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    status TEXT NOT NULL,
+    response_status INT,
+    error TEXT,
+    attempts INT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    delivered_at TIMESTAMPTZ
+  );
+  CREATE INDEX IF NOT EXISTS webhook_deliveries_webhook_idx ON webhook_deliveries (webhook_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS provider_webhook_events (
+    id UUID PRIMARY KEY,
+    provider TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    event_type TEXT,
+    merchant_id TEXT,
+    payload JSONB NOT NULL,
+    received_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE (provider, event_id)
+  );
+  `);
   console.log('Migrated - BC compliant tables ready');
-  process.exit(0);
 }
 
-migrate().catch((err) => {
-  console.error('Migration failed:', err.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  migrate()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error('Migration failed:', err.message);
+      process.exit(1);
+    });
+}
+
+module.exports = { migrate };
